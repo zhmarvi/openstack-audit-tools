@@ -1,0 +1,12 @@
+---
+# kubectl apply -k deploy/genestack   (after editing the image below)
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: openstack
+resources:
+  - rbac.yaml
+  - cronjobs.yaml
+images:
+  - name: openstack-audit-tools
+    newName: registry.example.com/openstack-audit-tools
+    newTag: latest

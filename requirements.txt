@@ -1,5 +1,9 @@
+# Python 3.8+.  Install into a virtualenv on the OSA deploy host or the
+# Genestack controller:
+#   python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt
 openstacksdk>=1.0
 SQLAlchemy>=1.4
 PyMySQL>=1.0
-# Install a PostgreSQL driver too when Nova/Cinder use PostgreSQL:
-# psycopg2-binary>=2.9
+PyYAML>=5.1
+# Optional: glance_image_audit.py --store s3
+# boto3>=1.26

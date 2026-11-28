@@ -1,0 +1,898 @@
+# Suspended, read-only audit CronJobs.  See docs/genestack-cronjobs.md.
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: openstack-audit-service-health
+  labels:
+    app.kubernetes.io/name: openstack-audit-tools
+    app.kubernetes.io/component: service-health
+spec:
+  schedule: 7 * * * *
+  suspend: true
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 7
+  failedJobsHistoryLimit: 7
+  jobTemplate:
+    spec:
+      ttlSecondsAfterFinished: 604800
+      backoffLimit: 0
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: openstack-audit-tools
+            app.kubernetes.io/component: service-health
+        spec:
+          serviceAccountName: openstack-audit-tools
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+          - name: audit
+            image: openstack-audit-tools
+            imagePullPolicy: IfNotPresent
+            command:
+            - /bin/bash
+            - -c
+            args:
+            - |
+              set -uo pipefail
+              rc=0
+              python /opt/openstack-audit-tools/scripts/service_health_audit.py --format json --quiet || rc=$?
+              # 2 = findings: keep the Job "Complete" so its log is kept for review.
+              if [ "$rc" -eq 2 ]; then exit 0; fi
+              exit "$rc"
+            env:
+            - name: HOME
+              value: /tmp
+            - name: PYTHONDONTWRITEBYTECODE
+              value: '1'
+            - name: OS_CLOUD
+              value: default
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop:
+                - ALL
+            terminationMessagePolicy: FallbackToLogsOnError
+            resources:
+              requests:
+                cpu: 100m
+                memory: 256Mi
+              limits:
+                cpu: '1'
+                memory: 1Gi
+            volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: clouds
+              mountPath: /etc/openstack
+              readOnly: true
+          volumes:
+          - name: tmp
+            emptyDir:
+              sizeLimit: 256Mi
+          - name: clouds
+            secret:
+              secretName: openstack-audit-clouds
+              defaultMode: 256
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: openstack-audit-stuck-resources
+  labels:
+    app.kubernetes.io/name: openstack-audit-tools
+    app.kubernetes.io/component: stuck-resources
+spec:
+  schedule: 17 * * * *
+  suspend: true
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 7
+  failedJobsHistoryLimit: 7
+  jobTemplate:
+    spec:
+      ttlSecondsAfterFinished: 604800
+      backoffLimit: 0
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: openstack-audit-tools
+            app.kubernetes.io/component: stuck-resources
+        spec:
+          serviceAccountName: openstack-audit-tools
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+          - name: audit
+            image: openstack-audit-tools
+            imagePullPolicy: IfNotPresent
+            command:
+            - /bin/bash
+            - -c
+            args:
+            - |
+              set -uo pipefail
+              rc=0
+              python /opt/openstack-audit-tools/scripts/stuck_resources_audit.py --format json --quiet --min-age-hours 1 || rc=$?
+              # 2 = findings: keep the Job "Complete" so its log is kept for review.
+              if [ "$rc" -eq 2 ]; then exit 0; fi
+              exit "$rc"
+            env:
+            - name: HOME
+              value: /tmp
+            - name: PYTHONDONTWRITEBYTECODE
+              value: '1'
+            - name: OS_CLOUD
+              value: default
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop:
+                - ALL
+            terminationMessagePolicy: FallbackToLogsOnError
+            resources:
+              requests:
+                cpu: 100m
+                memory: 256Mi
+              limits:
+                cpu: '1'
+                memory: 1Gi
+            volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: clouds
+              mountPath: /etc/openstack
+              readOnly: true
+          volumes:
+          - name: tmp
+            emptyDir:
+              sizeLimit: 256Mi
+          - name: clouds
+            secret:
+              secretName: openstack-audit-clouds
+              defaultMode: 256
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: openstack-audit-neutron-ports
+  labels:
+    app.kubernetes.io/name: openstack-audit-tools
+    app.kubernetes.io/component: neutron-ports
+spec:
+  schedule: 27 */6 * * *
+  suspend: true
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 7
+  failedJobsHistoryLimit: 7
+  jobTemplate:
+    spec:
+      ttlSecondsAfterFinished: 604800
+      backoffLimit: 0
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: openstack-audit-tools
+            app.kubernetes.io/component: neutron-ports
+        spec:
+          serviceAccountName: openstack-audit-tools
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+          - name: audit
+            image: openstack-audit-tools
+            imagePullPolicy: IfNotPresent
+            command:
+            - /bin/bash
+            - -c
+            args:
+            - |
+              set -uo pipefail
+              rc=0
+              python /opt/openstack-audit-tools/scripts/neutron_port_audit.py --format json --quiet || rc=$?
+              # 2 = findings: keep the Job "Complete" so its log is kept for review.
+              if [ "$rc" -eq 2 ]; then exit 0; fi
+              exit "$rc"
+            env:
+            - name: HOME
+              value: /tmp
+            - name: PYTHONDONTWRITEBYTECODE
+              value: '1'
+            - name: OS_CLOUD
+              value: default
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop:
+                - ALL
+            terminationMessagePolicy: FallbackToLogsOnError
+            resources:
+              requests:
+                cpu: 100m
+                memory: 256Mi
+              limits:
+                cpu: '1'
+                memory: 1Gi
+            volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: clouds
+              mountPath: /etc/openstack
+              readOnly: true
+          volumes:
+          - name: tmp
+            emptyDir:
+              sizeLimit: 256Mi
+          - name: clouds
+            secret:
+              secretName: openstack-audit-clouds
+              defaultMode: 256
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: openstack-audit-placement-allocations
+  labels:
+    app.kubernetes.io/name: openstack-audit-tools
+    app.kubernetes.io/component: placement-allocations
+spec:
+  schedule: 37 */6 * * *
+  suspend: true
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 7
+  failedJobsHistoryLimit: 7
+  jobTemplate:
+    spec:
+      ttlSecondsAfterFinished: 604800
+      backoffLimit: 0
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: openstack-audit-tools
+            app.kubernetes.io/component: placement-allocations
+        spec:
+          serviceAccountName: openstack-audit-tools
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+          - name: audit
+            image: openstack-audit-tools
+            imagePullPolicy: IfNotPresent
+            command:
+            - /bin/bash
+            - -c
+            args:
+            - |
+              set -uo pipefail
+              rc=0
+              python /opt/openstack-audit-tools/scripts/placement_allocation_audit.py --format json --quiet || rc=$?
+              # 2 = findings: keep the Job "Complete" so its log is kept for review.
+              if [ "$rc" -eq 2 ]; then exit 0; fi
+              exit "$rc"
+            env:
+            - name: HOME
+              value: /tmp
+            - name: PYTHONDONTWRITEBYTECODE
+              value: '1'
+            - name: OS_CLOUD
+              value: default
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop:
+                - ALL
+            terminationMessagePolicy: FallbackToLogsOnError
+            resources:
+              requests:
+                cpu: 100m
+                memory: 256Mi
+              limits:
+                cpu: '1'
+                memory: 1Gi
+            volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: clouds
+              mountPath: /etc/openstack
+              readOnly: true
+          volumes:
+          - name: tmp
+            emptyDir:
+              sizeLimit: 256Mi
+          - name: clouds
+            secret:
+              secretName: openstack-audit-clouds
+              defaultMode: 256
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: openstack-audit-placement-capacity
+  labels:
+    app.kubernetes.io/name: openstack-audit-tools
+    app.kubernetes.io/component: placement-capacity
+spec:
+  schedule: 47 */6 * * *
+  suspend: true
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 7
+  failedJobsHistoryLimit: 7
+  jobTemplate:
+    spec:
+      ttlSecondsAfterFinished: 604800
+      backoffLimit: 0
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: openstack-audit-tools
+            app.kubernetes.io/component: placement-capacity
+        spec:
+          serviceAccountName: openstack-audit-tools
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+          - name: audit
+            image: openstack-audit-tools
+            imagePullPolicy: IfNotPresent
+            command:
+            - /bin/bash
+            - -c
+            args:
+            - |
+              set -uo pipefail
+              rc=0
+              python /opt/openstack-audit-tools/scripts/placement_capacity_audit.py --format json --quiet || rc=$?
+              # 2 = findings: keep the Job "Complete" so its log is kept for review.
+              if [ "$rc" -eq 2 ]; then exit 0; fi
+              exit "$rc"
+            env:
+            - name: HOME
+              value: /tmp
+            - name: PYTHONDONTWRITEBYTECODE
+              value: '1'
+            - name: OS_CLOUD
+              value: default
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop:
+                - ALL
+            terminationMessagePolicy: FallbackToLogsOnError
+            resources:
+              requests:
+                cpu: 100m
+                memory: 256Mi
+              limits:
+                cpu: '1'
+                memory: 1Gi
+            volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: clouds
+              mountPath: /etc/openstack
+              readOnly: true
+          volumes:
+          - name: tmp
+            emptyDir:
+              sizeLimit: 256Mi
+          - name: clouds
+            secret:
+              secretName: openstack-audit-clouds
+              defaultMode: 256
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: openstack-audit-deleted-project-leftovers
+  labels:
+    app.kubernetes.io/name: openstack-audit-tools
+    app.kubernetes.io/component: deleted-project-leftovers
+spec:
+  schedule: 13 2 * * *
+  suspend: true
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 7
+  failedJobsHistoryLimit: 7
+  jobTemplate:
+    spec:
+      ttlSecondsAfterFinished: 604800
+      backoffLimit: 0
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: openstack-audit-tools
+            app.kubernetes.io/component: deleted-project-leftovers
+        spec:
+          serviceAccountName: openstack-audit-tools
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+          - name: audit
+            image: openstack-audit-tools
+            imagePullPolicy: IfNotPresent
+            command:
+            - /bin/bash
+            - -c
+            args:
+            - |
+              set -uo pipefail
+              rc=0
+              python /opt/openstack-audit-tools/scripts/deleted_project_leftovers_audit.py --format json --quiet || rc=$?
+              # 2 = findings: keep the Job "Complete" so its log is kept for review.
+              if [ "$rc" -eq 2 ]; then exit 0; fi
+              exit "$rc"
+            env:
+            - name: HOME
+              value: /tmp
+            - name: PYTHONDONTWRITEBYTECODE
+              value: '1'
+            - name: OS_CLOUD
+              value: default
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop:
+                - ALL
+            terminationMessagePolicy: FallbackToLogsOnError
+            resources:
+              requests:
+                cpu: 100m
+                memory: 256Mi
+              limits:
+                cpu: '1'
+                memory: 1Gi
+            volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: clouds
+              mountPath: /etc/openstack
+              readOnly: true
+          volumes:
+          - name: tmp
+            emptyDir:
+              sizeLimit: 256Mi
+          - name: clouds
+            secret:
+              secretName: openstack-audit-clouds
+              defaultMode: 256
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: openstack-audit-cinder-nova-attachments
+  labels:
+    app.kubernetes.io/name: openstack-audit-tools
+    app.kubernetes.io/component: cinder-nova-attachments
+spec:
+  schedule: 43 3 * * *
+  suspend: true
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 7
+  failedJobsHistoryLimit: 7
+  jobTemplate:
+    spec:
+      ttlSecondsAfterFinished: 604800
+      backoffLimit: 0
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: openstack-audit-tools
+            app.kubernetes.io/component: cinder-nova-attachments
+        spec:
+          serviceAccountName: openstack-audit-tools
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+          - name: audit
+            image: openstack-audit-tools
+            imagePullPolicy: IfNotPresent
+            command:
+            - /bin/bash
+            - -c
+            args:
+            - |
+              set -uo pipefail
+              rc=0
+              python /opt/openstack-audit-tools/scripts/cinder_nova_attachment_audit.py --format json --quiet --nova-api-db-url-file /etc/openstack-audit/db/nova_api.url --cinder-db-url-file /etc/openstack-audit/db/cinder.url || rc=$?
+              # 2 = findings: keep the Job "Complete" so its log is kept for review.
+              if [ "$rc" -eq 2 ]; then exit 0; fi
+              exit "$rc"
+            env:
+            - name: HOME
+              value: /tmp
+            - name: PYTHONDONTWRITEBYTECODE
+              value: '1'
+            - name: OS_CLOUD
+              value: default
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop:
+                - ALL
+            terminationMessagePolicy: FallbackToLogsOnError
+            resources:
+              requests:
+                cpu: 100m
+                memory: 256Mi
+              limits:
+                cpu: '1'
+                memory: 1Gi
+            volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: clouds
+              mountPath: /etc/openstack
+              readOnly: true
+            - name: db-urls
+              mountPath: /etc/openstack-audit/db
+              readOnly: true
+          volumes:
+          - name: tmp
+            emptyDir:
+              sizeLimit: 256Mi
+          - name: clouds
+            secret:
+              secretName: openstack-audit-clouds
+              defaultMode: 256
+          - name: db-urls
+            secret:
+              secretName: openstack-audit-db-urls
+              defaultMode: 256
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: openstack-audit-db-soft-delete
+  labels:
+    app.kubernetes.io/name: openstack-audit-tools
+    app.kubernetes.io/component: db-soft-delete
+spec:
+  schedule: 23 4 * * 0
+  suspend: true
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 7
+  failedJobsHistoryLimit: 7
+  jobTemplate:
+    spec:
+      ttlSecondsAfterFinished: 604800
+      backoffLimit: 0
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: openstack-audit-tools
+            app.kubernetes.io/component: db-soft-delete
+        spec:
+          serviceAccountName: openstack-audit-tools
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+          - name: audit
+            image: openstack-audit-tools
+            imagePullPolicy: IfNotPresent
+            command:
+            - /bin/bash
+            - -c
+            args:
+            - |
+              set -uo pipefail
+              rc=0
+              python /opt/openstack-audit-tools/scripts/db_soft_delete_report.py --format json --quiet --nova-api-db-url-file /etc/openstack-audit/db/nova_api.url --db-url-file /etc/openstack-audit/db/cinder.url --db-url-file /etc/openstack-audit/db/glance.url || rc=$?
+              # 2 = findings: keep the Job "Complete" so its log is kept for review.
+              if [ "$rc" -eq 2 ]; then exit 0; fi
+              exit "$rc"
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop:
+                - ALL
+            terminationMessagePolicy: FallbackToLogsOnError
+            resources:
+              requests:
+                cpu: 100m
+                memory: 256Mi
+              limits:
+                cpu: '1'
+                memory: 1Gi
+            volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: db-urls
+              mountPath: /etc/openstack-audit/db
+              readOnly: true
+            env:
+            - name: HOME
+              value: /tmp
+            - name: PYTHONDONTWRITEBYTECODE
+              value: '1'
+          volumes:
+          - name: tmp
+            emptyDir:
+              sizeLimit: 256Mi
+          - name: db-urls
+            secret:
+              secretName: openstack-audit-db-urls
+              defaultMode: 256
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: openstack-audit-mariadb-health
+  labels:
+    app.kubernetes.io/name: openstack-audit-tools
+    app.kubernetes.io/component: mariadb-health
+spec:
+  schedule: 3 * * * *
+  suspend: true
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 7
+  failedJobsHistoryLimit: 7
+  jobTemplate:
+    spec:
+      ttlSecondsAfterFinished: 604800
+      backoffLimit: 0
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: openstack-audit-tools
+            app.kubernetes.io/component: mariadb-health
+        spec:
+          serviceAccountName: openstack-audit-tools
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+          - name: audit
+            image: openstack-audit-tools
+            imagePullPolicy: IfNotPresent
+            command:
+            - /bin/bash
+            - -c
+            args:
+            - |
+              set -uo pipefail
+              rc=0
+              python /opt/openstack-audit-tools/scripts/mariadb_health_audit.py --format json --quiet --db-url-file /etc/openstack-audit/db/mariadb-nodes.url || rc=$?
+              # 2 = findings: keep the Job "Complete" so its log is kept for review.
+              if [ "$rc" -eq 2 ]; then exit 0; fi
+              exit "$rc"
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop:
+                - ALL
+            terminationMessagePolicy: FallbackToLogsOnError
+            resources:
+              requests:
+                cpu: 100m
+                memory: 256Mi
+              limits:
+                cpu: '1'
+                memory: 1Gi
+            volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: db-urls
+              mountPath: /etc/openstack-audit/db
+              readOnly: true
+            env:
+            - name: HOME
+              value: /tmp
+            - name: PYTHONDONTWRITEBYTECODE
+              value: '1'
+          volumes:
+          - name: tmp
+            emptyDir:
+              sizeLimit: 256Mi
+          - name: db-urls
+            secret:
+              secretName: openstack-audit-db-urls
+              defaultMode: 256
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: openstack-audit-rabbitmq
+  labels:
+    app.kubernetes.io/name: openstack-audit-tools
+    app.kubernetes.io/component: rabbitmq
+spec:
+  schedule: 33 * * * *
+  suspend: true
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 7
+  failedJobsHistoryLimit: 7
+  jobTemplate:
+    spec:
+      ttlSecondsAfterFinished: 604800
+      backoffLimit: 0
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: openstack-audit-tools
+            app.kubernetes.io/component: rabbitmq
+        spec:
+          serviceAccountName: openstack-audit-tools
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+          - name: audit
+            image: openstack-audit-tools
+            imagePullPolicy: IfNotPresent
+            command:
+            - /bin/bash
+            - -c
+            args:
+            - |
+              set -uo pipefail
+              rc=0
+              python /opt/openstack-audit-tools/scripts/rabbitmq_audit.py --format json --quiet --url http://rabbitmq.openstack.svc.cluster.local:15672 || rc=$?
+              # 2 = findings: keep the Job "Complete" so its log is kept for review.
+              if [ "$rc" -eq 2 ]; then exit 0; fi
+              exit "$rc"
+            env:
+            - name: HOME
+              value: /tmp
+            - name: PYTHONDONTWRITEBYTECODE
+              value: '1'
+            - name: RABBITMQ_USER
+              valueFrom:
+                secretKeyRef:
+                  name: rabbitmq-default-user
+                  key: username
+            - name: RABBITMQ_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: rabbitmq-default-user
+                  key: password
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop:
+                - ALL
+            terminationMessagePolicy: FallbackToLogsOnError
+            resources:
+              requests:
+                cpu: 100m
+                memory: 256Mi
+              limits:
+                cpu: '1'
+                memory: 1Gi
+            volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          volumes:
+          - name: tmp
+            emptyDir:
+              sizeLimit: 256Mi
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: openstack-audit-k8s-health
+  labels:
+    app.kubernetes.io/name: openstack-audit-tools
+    app.kubernetes.io/component: k8s-health
+spec:
+  schedule: 53 * * * *
+  suspend: true
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 7
+  failedJobsHistoryLimit: 7
+  jobTemplate:
+    spec:
+      ttlSecondsAfterFinished: 604800
+      backoffLimit: 0
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: openstack-audit-tools
+            app.kubernetes.io/component: k8s-health
+        spec:
+          serviceAccountName: openstack-audit-tools
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+          - name: audit
+            image: openstack-audit-tools
+            imagePullPolicy: IfNotPresent
+            command:
+            - /bin/bash
+            - -c
+            args:
+            - |
+              set -uo pipefail
+              rc=0
+              python /opt/openstack-audit-tools/genestack/k8s_health_audit.py --format json --quiet --helm-command '' || rc=$?
+              # 2 = findings: keep the Job "Complete" so its log is kept for review.
+              if [ "$rc" -eq 2 ]; then exit 0; fi
+              exit "$rc"
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop:
+                - ALL
+            terminationMessagePolicy: FallbackToLogsOnError
+            resources:
+              requests:
+                cpu: 100m
+                memory: 256Mi
+              limits:
+                cpu: '1'
+                memory: 1Gi
+            env:
+            - name: HOME
+              value: /tmp
+            - name: PYTHONDONTWRITEBYTECODE
+              value: '1'
+            volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          volumes:
+          - name: tmp
+            emptyDir:
+              sizeLimit: 256Mi

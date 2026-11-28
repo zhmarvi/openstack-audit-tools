@@ -1,0 +1,48 @@
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: openstack-audit-tools
+  labels:
+    app.kubernetes.io/name: openstack-audit-tools
+---
+# Read-only cluster access for genestack/k8s_health_audit.py.
+# No secrets access: Helm release checks (which read release secrets) are
+# disabled in the CronJob and should be run interactively instead.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: openstack-audit-tools-read
+  labels:
+    app.kubernetes.io/name: openstack-audit-tools
+rules:
+  - apiGroups: [""]
+    resources: [nodes, namespaces, pods, persistentvolumeclaims]
+    verbs: [get, list]
+  - apiGroups: [apps]
+    resources: [daemonsets, deployments, statefulsets]
+    verbs: [get, list]
+  - apiGroups: [batch]
+    resources: [jobs, cronjobs]
+    verbs: [get, list]
+  - apiGroups: [k8s.mariadb.com]
+    resources: [mariadbs]
+    verbs: [get, list]
+  - apiGroups: [rabbitmq.com]
+    resources: [rabbitmqclusters]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: openstack-audit-tools-read
+  labels:
+    app.kubernetes.io/name: openstack-audit-tools
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: openstack-audit-tools-read
+subjects:
+  - kind: ServiceAccount
+    name: openstack-audit-tools
+    namespace: openstack

@@ -16,19 +16,25 @@ keeps its database connection in ``/etc/cinder/cinder.conf``; the script
 reads that file automatically when it exists and also understands
 Cinder-specific database sections in ``nova.conf``.
 
-Exit status:
+Exit status (Genestack ops-tools convention):
     0  No errors or warnings were found.
-    1  The audit completed and found an inconsistency or warning.
-    2  The audit could not complete (configuration, API, or database error).
+    1  The audit could not complete (configuration, API, or database error).
+    2  The audit completed and found an inconsistency or warning.
+
+Database sessions are set to read-only on connect, so the database rejects
+writes even when the account used has write privileges.
 
 Examples:
 
     python3 cinder_nova_attachment_audit.py \
         --os-cloud admin \
         --project-id 11111111-1111-1111-1111-111111111111 \
-        --nova-db-url 'mysql+pymysql://audit:***@nova-db/nova_cell1' \
-        --nova-db-url 'mysql+pymysql://audit:***@nova-db/nova_cell2' \
-        --cinder-db-url 'mysql+pymysql://audit:***@cinder-db/cinder'
+        --nova-api-db-url-file ~/.audit/nova_api.url \
+        --cinder-db-url-file ~/.audit/cinder.url
+
+    ``--nova-api-db-url-file`` discovers every cell (including cell0) from
+    ``nova_api.cell_mappings``.  See docs/database-access.md for how to build
+    the URL files on openstack-ansible and Genestack.
 
     Audit every project (requires permission to list all projects):
 
@@ -63,68 +69,51 @@ import sys
 import textwrap
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-class AuditError(RuntimeError):
-    """Raised when the audit cannot safely produce a complete result."""
+from openstack_audit import db as audit_db  # noqa: E402
+from openstack_audit.common import (  # noqa: E402
+    EXIT_ERROR,
+    EXIT_FINDINGS,
+    EXIT_OK,
+    AuditError,
+    Log,
+    json_safe,
+    normalize,
+    resource_value,
+    sanitize_error,
+)
+
+# Server states in which Nova and Cinder legitimately hold extra or changing
+# attachment records (live migration, cold migration/resize, evacuation).
+TRANSITIONAL_TASK_STATES = {
+    "migrating",
+    "resize_prep",
+    "resize_migrating",
+    "resize_migrated",
+    "resize_finish",
+    "resize_reverting",
+    "resize_confirming",
+    "rebuilding",
+    "rebuild_spawning",
+    "rebuild_block_device_mapping",
+    "unshelving",
+    "shelving",
+    "deleting",
+    "attaching_volume",
+    "detaching_volume",
+    "swapping_volume",
+}
+TRANSITIONAL_STATUSES = {"MIGRATING", "RESIZE", "VERIFY_RESIZE", "REVERT_RESIZE", "REBUILD"}
 
 
-def _normalize(value: Any) -> str | None:
-    """Return a normalized identifier/status value, or None for blank data."""
-
-    if value is None:
-        return None
-    text = str(value).strip()
-    return text.lower() if text else None
-
-
-def _json_safe(value: Any) -> Any:
-    """Convert common database/API values into JSON-compatible values."""
-
-    if isinstance(value, (dt.datetime, dt.date, dt.time)):
-        return value.isoformat()
-    if isinstance(value, (bytes, bytearray)):
-        return value.hex()
-    if isinstance(value, Mapping):
-        return {str(k): _json_safe(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple, set)):
-        return [_json_safe(v) for v in value]
-    try:
-        json.dumps(value)
-    except (TypeError, ValueError):
-        return str(value)
-    return value
-
-
-def _resource_value(resource: Any, *names: str) -> Any:
-    """Get a value from an SDK resource, accepting API and SDK key styles."""
-
-    data: dict[str, Any] = {}
-    if isinstance(resource, Mapping):
-        data.update(resource)
-    else:
-        to_dict = getattr(resource, "to_dict", None)
-        if callable(to_dict):
-            try:
-                converted = to_dict()
-                if isinstance(converted, Mapping):
-                    data.update(converted)
-            except Exception:
-                # Attribute access below can still work for SDK resources.
-                pass
-
-    for name in names:
-        if name in data and data[name] is not None:
-            return data[name]
-    for name in names:
-        try:
-            value = getattr(resource, name)
-        except (AttributeError, KeyError, TypeError):
-            continue
-        if value is not None:
-            return value
-    return None
+_normalize = normalize
+_json_safe = json_safe
+_resource_value = resource_value
+_sanitize_error = sanitize_error
 
 
 def _row_value(row: Mapping[str, Any], name: str) -> Any:
@@ -262,7 +251,7 @@ def _load_nova_rows(
 ) -> list[dict[str, Any]]:
     engine = None
     try:
-        engine = _sa.create_engine(db_url, pool_pre_ping=True)
+        engine = audit_db.readonly_engine(db_url)
         table, selected = _table(
             engine,
             "block_device_mapping",
@@ -297,7 +286,7 @@ def _load_cinder_rows(
 ) -> list[dict[str, Any]]:
     engine = None
     try:
-        engine = _sa.create_engine(db_url, pool_pre_ping=True)
+        engine = audit_db.readonly_engine(db_url)
         table, selected = _table(
             engine,
             "volume_attachment",
@@ -641,6 +630,23 @@ def _audit_api_record(
             )
 
     record.pop("_finding_keys", None)
+    if record.get("transitional_state") and record["findings"]:
+        # Live/cold migration, resize, rebuild, and attach/detach operations
+        # create or swap attachment rows while they run.  Report what was
+        # seen, but do not call it an error until the server settles.
+        for finding in record["findings"]:
+            if finding["severity"] == "ERROR":
+                finding["severity"] = "WARN"
+                finding.setdefault("details", {})["downgraded_from"] = "ERROR"
+        _add_finding(
+            record,
+            "SERVER_IN_TRANSITIONAL_STATE",
+            "WARN",
+            "The server is migrating, resizing, rebuilding, or changing volumes; re-run after it settles.",
+            status=record.get("instance_status"),
+            task_state=record.get("instance_task_state"),
+        )
+        record.pop("_finding_keys", None)
     if any(f["severity"] == "ERROR" for f in record["findings"]):
         record["status"] = "ERROR"
     elif record["findings"]:
@@ -649,10 +655,17 @@ def _audit_api_record(
         record["status"] = "OK"
 
 
-def _make_api_inventory(conn: Any, project_id: str | None, all_projects: bool) -> tuple[
-    list[dict[str, Any]], list[str], list[dict[str, str]]
-]:
-    """Return API attachment records, instance UUIDs, and operational errors."""
+def _is_transitional(status: Any, task_state: Any) -> bool:
+    return (
+        (_normalize(task_state) or "") in TRANSITIONAL_TASK_STATES
+        or str(status or "").upper() in TRANSITIONAL_STATUSES
+    )
+
+
+def _list_scoped_servers(
+    conn: Any, project_id: str | None, all_projects: bool
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Return in-scope server summaries and operational errors."""
 
     try:
         list_kwargs: dict[str, Any] = {
@@ -666,28 +679,19 @@ def _make_api_inventory(conn: Any, project_id: str | None, all_projects: bool) -
     except Exception as error:
         raise AuditError(f"could not list Nova servers: {_sanitize_error(error)}") from error
 
-    records: list[dict[str, Any]] = []
-    instance_ids: list[str] = []
+    scoped: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     normalized_project_id = _normalize(project_id)
     for server in servers:
         instance_id = _normalize(_resource_value(server, "id", "server_id"))
         if not instance_id:
-            errors.append(
-                {
-                    "scope": "server-list",
-                    "message": "Nova returned a server without an ID",
-                }
-            )
+            errors.append({"scope": "server-list", "message": "Nova returned a server without an ID"})
             continue
-        server_project = _normalize(
-            _resource_value(server, "project_id", "tenant_id", "projectId")
-        )
+        server_project = _normalize(_resource_value(server, "project_id", "tenant_id", "projectId"))
         # A project-scoped token may not return project_id.  In that mode the
         # server list is already scoped.  When a target project was supplied,
         # an all-projects response must expose the field so a server from
-        # another project cannot enter the audit.  With no target project,
-        # every server returned by the all-projects listing is in scope.
+        # another project cannot enter the audit.
         if project_id and all_projects and not server_project:
             errors.append(
                 {
@@ -698,43 +702,52 @@ def _make_api_inventory(conn: Any, project_id: str | None, all_projects: bool) -
             continue
         if normalized_project_id and server_project and server_project != normalized_project_id:
             continue
-        instance_ids.append(instance_id)
+        status = _resource_value(server, "status")
+        task_state = _resource_value(server, "task_state", "OS-EXT-STS:task_state")
+        scoped.append(
+            {
+                "instance_id": instance_id,
+                "project_id": server_project,
+                "instance_name": _resource_value(server, "name"),
+                "instance_status": status,
+                "instance_task_state": task_state,
+                "transitional_state": _is_transitional(status, task_state),
+            }
+        )
+    return scoped, errors
+
+
+def _api_attachment_records(
+    conn: Any, servers: Sequence[Mapping[str, Any]]
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Return Compute API volume attachments for ``servers``."""
+
+    records: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    for server in servers:
+        instance_id = server["instance_id"]
         try:
-            attachments = conn.compute.volume_attachments(instance_id)
-            for attachment in attachments:
+            for attachment in conn.compute.volume_attachments(instance_id):
                 # At compute microversion 2.89+, attachment_id and bdm_uuid
                 # are returned.  Before that, id is the volume ID, not the
                 # Cinder attachment ID, so it is deliberately only a fallback
                 # for volume_id.
-                volume_id = _normalize(
-                    _resource_value(attachment, "volume_id", "volumeId", "id")
-                )
+                volume_id = _normalize(_resource_value(attachment, "volume_id", "volumeId", "id"))
                 if not volume_id:
                     errors.append(
-                        {
-                            "scope": instance_id,
-                            "message": "Nova returned an attachment without a volume ID",
-                        }
+                        {"scope": instance_id, "message": "Nova returned an attachment without a volume ID"}
                     )
                     continue
-                records.append(
+                record = dict(server)
+                record.update(
                     {
-                        "instance_id": instance_id,
-                        "project_id": server_project,
-                        "instance_name": _resource_value(server, "name"),
-                        "instance_status": _resource_value(server, "status"),
                         "volume_id": volume_id,
-                        "device": _resource_value(
-                            attachment, "device", "mountpoint"
-                        ),
-                        "api_attachment_id": _resource_value(
-                            attachment, "attachment_id", "attachmentId"
-                        ),
-                        "api_bdm_uuid": _resource_value(
-                            attachment, "bdm_uuid", "bdmUuid"
-                        ),
+                        "device": _resource_value(attachment, "device", "mountpoint"),
+                        "api_attachment_id": _resource_value(attachment, "attachment_id", "attachmentId"),
+                        "api_bdm_uuid": _resource_value(attachment, "bdm_uuid", "bdmUuid"),
                     }
                 )
+                records.append(record)
         except Exception as error:
             errors.append(
                 {
@@ -742,7 +755,7 @@ def _make_api_inventory(conn: Any, project_id: str | None, all_projects: bool) -
                     "message": f"could not list volume attachments: {_sanitize_error(error)}",
                 }
             )
-    return records, instance_ids, errors
+    return records, errors
 
 
 def _summary(
@@ -762,6 +775,45 @@ def _summary(
         "database_only_findings": len(database_only),
         "ignored_nova_bdm_rows_without_volume_id": ignored_nova_bdm_rows,
     }
+
+
+def _nova_targets(
+    args: argparse.Namespace,
+    nova_config_sources: Sequence[tuple[str, bool]],
+    log: Log,
+) -> list[tuple[str, str]]:
+    """Return ``(label, url)`` for every Nova cell database to read."""
+
+    targets: list[tuple[str, str]] = []
+    for api_url in audit_db.resolve_urls(
+        args.nova_api_db_url, args.nova_api_db_url_file, "NOVA_API_DB_URL", log
+    ):
+        targets.extend(audit_db.discover_cells(api_url, args.cell_db_host_override, log))
+    explicit = audit_db.resolve_urls(args.nova_db_url, args.nova_db_url_file, None, log)
+    targets.extend((f"nova-db-{index}", url) for index, url in enumerate(explicit, start=1))
+    if not targets:
+        try:
+            fallback = _database_urls(None, "NOVA_DB_URL", nova_config_sources, "nova")
+        except AuditError as error:
+            raise AuditError(
+                f"no Nova database URL: {error}; use --nova-api-db-url-file (discovers all "
+                "cells), --nova-db-url-file, NOVA_DB_URL, or --nova-conf"
+            ) from error
+        targets = [(f"nova-db-{index}", url) for index, url in enumerate(fallback, start=1)]
+        if targets:
+            log.warn(
+                "using the [database] connection from nova.conf; this covers one cell only. "
+                "Use --nova-api-db-url-file to audit every cell, including cell0"
+            )
+    if not targets:
+        raise AuditError(
+            "no Nova database URL found; use --nova-api-db-url-file, --nova-db-url-file, "
+            "or NOVA_DB_URL"
+        )
+    unique: dict[str, str] = {}
+    for label, url in targets:
+        unique.setdefault(url, label)
+    return [(label, url) for url, label in unique.items()]
 
 
 def audit(args: argparse.Namespace) -> dict[str, Any]:
@@ -794,28 +846,21 @@ def audit(args: argparse.Namespace) -> dict[str, Any]:
     else:
         cinder_config_sources = [(path, False) for path in nova_conf_paths]
 
-    nova_urls = _database_urls(
-        args.nova_db_url,
-        "NOVA_DB_URL",
-        nova_config_sources,
-        "nova",
-    )
-    cinder_urls = _database_urls(
-        args.cinder_db_url,
-        "CINDER_DB_URL",
-        cinder_config_sources,
-        "cinder",
-    )
-    if not nova_urls:
-        raise AuditError(
-            "no Nova cell database URL found; set [database] connection in "
-            f"{', '.join(nova_conf_paths)}, or use --nova-db-url/NOVA_DB_URL"
-        )
+    log = Log(getattr(args, "quiet", False))
+    nova_targets = _nova_targets(args, nova_config_sources, log)
+    cinder_urls = audit_db.resolve_urls(args.cinder_db_url, args.cinder_db_url_file, None, log)
+    if not cinder_urls:
+        try:
+            cinder_urls = _database_urls(None, "CINDER_DB_URL", cinder_config_sources, "cinder")
+        except AuditError as error:
+            raise AuditError(
+                f"no Cinder database URL: {error}; use --cinder-db-url-file, CINDER_DB_URL, "
+                "or --cinder-conf"
+            ) from error
     if not cinder_urls:
         raise AuditError(
-            "no Cinder database URL found; set [database] connection in "
-            "/etc/cinder/cinder.conf, or a Cinder-specific database setting in "
-            f"{', '.join(nova_conf_paths)}, or use --cinder-db-url/CINDER_DB_URL"
+            "no Cinder database URL found; use --cinder-db-url-file, CINDER_DB_URL, "
+            "or a [database] connection in /etc/cinder/cinder.conf"
         )
 
     try:
@@ -831,12 +876,34 @@ def audit(args: argparse.Namespace) -> dict[str, Any]:
     except Exception as error:
         raise AuditError(f"could not connect to OpenStack: {_sanitize_error(error)}") from error
 
-    api_records, instance_ids, api_errors = _make_api_inventory(
-        conn,
-        args.project_id,
-        args.all_projects,
-    )
-    project_instances = sorted(set(instance_ids))
+    servers, api_errors = _list_scoped_servers(conn, args.project_id, args.all_projects)
+    project_instances = sorted({server["instance_id"] for server in servers})
+    log.info(f"{len(project_instances)} servers in scope; reading Nova block_device_mapping")
+
+    nova_rows: list[dict[str, Any]] = []
+    cinder_rows: list[dict[str, Any]] = []
+    database_errors: list[str] = []
+    for label, url in nova_targets:
+        try:
+            nova_rows.extend(_load_nova_rows(url, label, project_instances))
+        except AuditError as error:
+            database_errors.append(str(error))
+
+    # Nova's attachment API is built from active volume BDM rows, so only
+    # servers with such rows need an API call.  When any Nova database could
+    # not be read, fall back to asking the API about every server.
+    if database_errors or args.full_api_scan:
+        api_servers = servers
+    else:
+        with_volumes = {
+            _normalize(row.get("instance_uuid"))
+            for row in _active(nova_rows)
+            if _normalize(row.get("volume_id"))
+        }
+        api_servers = [server for server in servers if server["instance_id"] in with_volumes]
+    log.info(f"querying the Compute API for attachments on {len(api_servers)} servers")
+    api_records, attachment_errors = _api_attachment_records(conn, api_servers)
+    api_errors.extend(attachment_errors)
     api_volume_ids = sorted(
         {
             _normalize(record.get("volume_id"))
@@ -844,17 +911,6 @@ def audit(args: argparse.Namespace) -> dict[str, Any]:
             if _normalize(record.get("volume_id"))
         }
     )
-
-    nova_rows: list[dict[str, Any]] = []
-    cinder_rows: list[dict[str, Any]] = []
-    database_errors: list[str] = []
-    for index, url in enumerate(nova_urls, start=1):
-        try:
-            nova_rows.extend(
-                _load_nova_rows(url, f"nova-cell-{index}", project_instances)
-            )
-        except AuditError as error:
-            database_errors.append(str(error))
 
     relevant_attachment_ids = sorted(
         {
@@ -954,8 +1010,15 @@ def audit(args: argparse.Namespace) -> dict[str, Any]:
             record.pop("nova_bdm_rows", None)
             record.pop("cinder_attachment_rows_for_volume_instance", None)
 
+    summary = _summary(api_records, database_only, ignored_nova_bdm_rows)
+    summary["servers_in_scope"] = len(project_instances)
+    summary["api_attachment_calls"] = len(api_servers)
+    summary["records_transitional"] = sum(bool(r.get("transitional_state")) for r in api_records)
     report: dict[str, Any] = {
+        "schema_version": 1,
+        "tool": "cinder_nova_attachment_audit",
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "nova_databases": [label for label, _url in nova_targets],
         "project_id": args.project_id,
         "project_scope": (
             f"PROJECT:{args.project_id}"
@@ -964,11 +1027,7 @@ def audit(args: argparse.Namespace) -> dict[str, Any]:
         ),
         "compute_api_version": args.compute_api_version,
         "read_only": True,
-        "summary": _summary(
-            api_records,
-            database_only,
-            ignored_nova_bdm_rows,
-        ),
+        "summary": summary,
         "records": api_records,
         "database_only": database_only,
         "operational_errors": api_errors + [
@@ -1162,24 +1221,32 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--project-id",
-        default=os.environ.get("OS_PROJECT_ID"),
-        help="project UUID to audit; omit with --all-projects to audit every project (default: OS_PROJECT_ID)",
+        default=None,
+        help=(
+            "project UUID to audit; omit to audit every project.  OS_PROJECT_ID is "
+            "deliberately not used as a default so an admin openrc cannot silently "
+            "narrow an all-projects audit"
+        ),
     )
     parser.add_argument(
         "--compute-api-version",
         default="2.89",
         help="Nova compute microversion; 2.89 exposes attachment_id and bdm_uuid (default: 2.89)",
     )
+    audit_db.add_db_args(parser, "nova-api", "nova_api (discovers every cell from cell_mappings)", "NOVA_API_DB_URL")
     parser.add_argument(
-        "--nova-db-url",
-        action="append",
-        help="Nova cell DB SQLAlchemy URL; repeat once per cell (overrides config and NOVA_DB_URL)",
+        "--cell-db-host-override",
+        metavar="HOST[:PORT]",
+        help="replace the host in discovered cell URLs, e.g. a Genestack MariaDB ClusterIP",
     )
+    audit_db.add_db_args(parser, "nova", "Nova cell (repeat once per cell)", "NOVA_DB_URL")
+    audit_db.add_db_args(parser, "cinder", "Cinder", "CINDER_DB_URL")
     parser.add_argument(
-        "--cinder-db-url",
-        action="append",
-        help="Cinder DB SQLAlchemy URL (overrides config and CINDER_DB_URL)",
+        "--full-api-scan",
+        action="store_true",
+        help="query Compute API attachments for every server, not only servers with volume BDM rows",
     )
+    parser.add_argument("--quiet", action="store_true", help="suppress progress messages on stderr")
     parser.add_argument(
         "--nova-conf",
         action="append",
@@ -1229,6 +1296,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--verbose",
         action="store_true",
         help="include OK records in table output",
+    )
+    parser.add_argument(
+        "--exit-zero",
+        action="store_true",
+        help="return 0 even when findings exist; operational errors still return 1",
     )
     return parser
 
@@ -1639,7 +1711,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps({"read_only": True, "operational_errors": [message]}))
         else:
             print(message, file=sys.stderr)
-        return 2
+        return EXIT_ERROR
     _sa = sqlalchemy_module
 
     try:
@@ -1660,7 +1732,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         else:
             print(f"Audit could not complete: {error}", file=sys.stderr)
-        return 2
+        return EXIT_ERROR
 
     if args.format == "json":
         print(json.dumps(report, indent=2, sort_keys=True))
@@ -1670,9 +1742,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         _print_text(report, args.verbose, args.width)
 
     if report.get("operational_errors"):
-        return 2
+        return EXIT_ERROR
     summary = report["summary"]
-    return 1 if summary["records_warn"] or summary["records_error"] or summary["database_only_findings"] else 0
+    has_findings = summary["records_warn"] or summary["records_error"] or summary["database_only_findings"]
+    return EXIT_FINDINGS if has_findings and not args.exit_zero else EXIT_OK
 
 
 if __name__ == "__main__":

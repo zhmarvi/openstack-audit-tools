@@ -1,4 +1,8 @@
 ---
+# Read-only collector for openstack-ansible computes (nova-compute and libvirt
+# on the host).  Genestack runs libvirt in a pod; use
+# genestack/collect_instances.py there instead.  Both write the
+# same JSON schema, consumed by scripts/nova_instance_audit.py.
 - name: Collect Nova instance directory evidence
   hosts: "{{ nova_compute_group | default('nova_compute') }}"
   gather_facts: false
@@ -6,8 +10,11 @@
 
   vars:
     instances_path: /var/lib/nova/instances
-    output_dir: "{{ playbook_dir }}/../audit-data"
+    output_dir: "{{ playbook_dir }}/../audit-data/instances"
     collect_directory_sizes: false
+    # Command used to talk to libvirt.  Override if virsh needs an explicit
+    # URI, e.g. "virsh -c qemu:///system".
+    virsh_command: virsh
 
   tasks:
     - name: Create the controller-side output directory
@@ -68,21 +75,25 @@
 
     - name: Collect libvirt domain UUIDs and states
       ansible.builtin.shell: |
+        virsh_cmd={{ virsh_command | quote }}
         domain_rc=0
-        domain_names="$(virsh list --all --name 2>/dev/null)" || domain_rc=$?
+        domain_names="$($virsh_cmd list --all --name 2>/dev/null)" || domain_rc=$?
         printf 'VIRSH_RC\t%s\n' "$domain_rc"
 
         if [ "$domain_rc" -eq 0 ]; then
           while IFS= read -r domain_name; do
             [ -n "$domain_name" ] || continue
-            domain_uuid="$(virsh domuuid "$domain_name" 2>/dev/null \
+            domain_uuid="$($virsh_cmd domuuid "$domain_name" 2>/dev/null \
               | tr -d '\r' | head -n 1)"
-            domain_state="$(virsh domstate "$domain_name" 2>/dev/null \
+            domain_state="$($virsh_cmd domstate "$domain_name" 2>/dev/null \
               | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
             printf 'DOMAIN\t%s\t%s\t%s\n' \
               "$domain_name" "$domain_uuid" "$domain_state"
           done <<< "$domain_names"
         fi
+        # Propagate the virsh result so the analyzer never treats a failed
+        # libvirt query as "no domains on this compute".
+        exit "$domain_rc"
       args:
         executable: /bin/bash
       register: libvirt_domains
@@ -115,6 +126,7 @@
         content: >-
           {{ {
             'schema_version': 1,
+            'collector': 'ansible',
             'collected_at': lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ'),
             'inventory_hostname': inventory_hostname,
             'ansible_host': ansible_host | default(inventory_hostname),

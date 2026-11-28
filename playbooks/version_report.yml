@@ -1,0 +1,99 @@
+---
+# Read-only version inventory for openstack-ansible hosts.
+# Writes one JSON file per host for scripts/version_drift_report.py.
+# Genestack: use genestack/collect_versions.py instead.
+#
+# The OSA dynamic inventory group "hosts" contains every physical host.
+- name: Collect package, kernel, and OpenStack venv versions
+  hosts: "{{ version_hosts | default('hosts') }}"
+  gather_facts: false
+  become: true
+
+  vars:
+    output_dir: "{{ playbook_dir }}/../audit-data/versions"
+    # The first group in this list that a host belongs to becomes its role;
+    # versions are compared between hosts with the same role.
+    version_role_groups:
+      - compute_hosts
+      - nova_compute
+      - network_hosts
+      - network-infra_hosts
+      - storage_hosts
+      - shared-infra_hosts
+      - haproxy_hosts
+      - log_hosts
+    version_packages:
+      - qemu-system-x86
+      - qemu-kvm
+      - libvirt-daemon
+      - libvirt-daemon-system
+      - openvswitch-switch
+      - openvswitch
+      - ovn-host
+      - neutron-linuxbridge-agent
+      - bridge-utils
+      - open-iscsi
+      - iscsi-initiator-utils
+      - multipath-tools
+      - device-mapper-multipath
+      - ceph-common
+      - rabbitmq-server
+      - mariadb-server
+      - haproxy
+      - keepalived
+      - memcached
+      - python3
+
+  tasks:
+    - name: Create the controller-side output directory
+      ansible.builtin.file:
+        path: "{{ output_dir }}"
+        state: directory
+        mode: "0750"
+      delegate_to: localhost
+      become: false
+      run_once: true
+
+    - name: Collect kernel, OS, package, and venv versions
+      ansible.builtin.shell: |
+        printf 'KERNEL\t%s\n' "$(uname -r)"
+        . /etc/os-release 2>/dev/null && printf 'OS\t%s\n' "$PRETTY_NAME"
+        for p in {{ version_packages | map('quote') | join(' ') }}; do
+          if command -v dpkg-query >/dev/null 2>&1; then
+            v=$(dpkg-query -W -f='${Status} ${Version}' "$p" 2>/dev/null | awk '$3 == "installed" {print $4}')
+          else
+            v=$(rpm -q --qf '%{VERSION}-%{RELEASE}' "$p" 2>/dev/null | grep -v 'not installed')
+          fi
+          [ -n "$v" ] && printf 'PKG\t%s\t%s\n' "$p" "$v"
+        done
+        if [ -d /openstack/venvs ]; then
+          for d in /openstack/venvs/*/; do
+            n=$(basename "$d")
+            printf 'VENV\t%s\t%s\n' "${n%-*}" "${n##*-}"
+          done
+        fi
+        true
+      args:
+        executable: /bin/bash
+      register: versions
+      changed_when: false
+      failed_when: false
+
+    - name: Write one collection file per host
+      ansible.builtin.copy:
+        dest: >-
+          {{ output_dir }}/{{ inventory_hostname
+          | regex_replace('[^A-Za-z0-9_.-]', '_') }}.json
+        mode: "0640"
+        content: >-
+          {{ {
+            'schema_version': 1,
+            'collector': 'ansible',
+            'collected_at': lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ'),
+            'inventory_hostname': inventory_hostname,
+            'role': (version_role_groups | intersect(group_names) | first) | default('other'),
+            'raw': versions.stdout | default(''),
+            'rc': versions.rc | default(-1),
+          } | to_nice_json }}
+      delegate_to: localhost
+      become: false

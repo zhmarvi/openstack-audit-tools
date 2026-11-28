@@ -3,11 +3,16 @@
 
 This tool is intentionally report-only. It consumes:
 
-* JSON files produced by audit_instances.yml; and
+* JSON files produced by playbooks/audit_instances.yml (openstack-ansible)
+  or genestack/collect_instances.py (Genestack); and
 * JSON server listings produced by the OpenStack client.
 
 It does not connect to OpenStack, libvirt, or remote hosts, and it never
 deletes or changes anything.
+
+Exit status: 0 no findings, 1 error or incomplete collection (see the
+warnings), 2 findings (see --findings-only for the classifications that count
+as findings).
 """
 
 from __future__ import annotations
@@ -23,6 +28,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from textwrap import shorten
 from typing import Any, Iterable
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from openstack_audit.common import EXIT_ERROR, EXIT_FINDINGS, EXIT_OK  # noqa: E402
 
 
 UUID_PATTERN = (
@@ -216,6 +225,12 @@ def parse_compute_file(path: Path, now: float, min_age_days: float) -> tuple[lis
 
     domain_by_uuid: dict[str, dict[str, str]] = {}
     for parts in parse_tab_lines(data.get("libvirt")):
+        # Collections taken before the VIRSH_RC fix always reported
+        # libvirt_rc=0; trust the in-band virsh status line as well.
+        if parts and parts[0] == "VIRSH_RC" and len(parts) >= 2 and parts[1].strip() != "0":
+            libvirt_known = False
+            libvirt_rc = parts[1].strip()
+            continue
         if not parts or parts[0] != "DOMAIN" or len(parts) < 4:
             continue
         domain_name, domain_uuid, state = parts[1], parts[2].lower(), "\t".join(parts[3:])
@@ -648,6 +663,12 @@ def parse_args() -> argparse.Namespace:
         default=160,
         help="maximum table width (default: 160)",
     )
+    parser.add_argument(
+        "--exit-zero",
+        action="store_true",
+        help="return 0 even when findings exist; errors still return 1",
+    )
+    parser.add_argument("--quiet", action="store_true", help="do not print warnings to stderr")
     return parser.parse_args()
 
 
@@ -655,27 +676,24 @@ def main() -> int:
     args = parse_args()
     if args.min_age_days < 0:
         print("--min-age-days must be non-negative", file=sys.stderr)
-        return 2
+        return EXIT_ERROR
     if args.width < 80:
         print("--width must be at least 80", file=sys.stderr)
-        return 2
+        return EXIT_ERROR
     if not args.compute_dir.is_dir():
         print(f"compute directory does not exist: {args.compute_dir}", file=sys.stderr)
-        return 2
+        return EXIT_ERROR
 
     try:
         report = build_report(args.compute_dir, args.servers, args.deleted, args.min_age_days)
     except RuntimeError as exc:
         print(str(exc), file=sys.stderr)
-        return 2
+        return EXIT_ERROR
 
-    rows = report["rows"]
-    if args.findings_only:
-        rows = [
-            row
-            for row in rows
-            if row.get("classification") not in NON_FINDING_CLASSIFICATIONS
-        ]
+    finding_rows = [
+        row for row in report["rows"] if row.get("classification") not in NON_FINDING_CLASSIFICATIONS
+    ]
+    rows = finding_rows if args.findings_only else report["rows"]
 
     if args.format == "json":
         output = dict(report)
@@ -687,12 +705,21 @@ def main() -> int:
         print_table(rows, args.width)
         print()
         print(json.dumps(report["summary"], indent=2, sort_keys=True))
-        if report["warnings"]:
+        if report["warnings"] and not args.quiet:
             print("\nWarnings:")
             for warning in report["warnings"]:
                 print(f"- {warning}")
 
-    return 0
+    if args.format != "table" and report["warnings"] and not args.quiet:
+        for warning in report["warnings"]:
+            print(f"WARNING: {warning}", file=sys.stderr)
+    # Any warning means a collection was missing or failed, so the result is
+    # incomplete (Genestack convention: 1 = scanner error).
+    if not report["summary"]["compute_files"] or report["warnings"]:
+        return EXIT_ERROR
+    if finding_rows and not args.exit_zero:
+        return EXIT_FINDINGS
+    return EXIT_OK
 
 
 if __name__ == "__main__":

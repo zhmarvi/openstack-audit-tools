@@ -1,105 +1,91 @@
 # Nova instance directory audit
 
-This directory contains a report-only audit for `/var/lib/nova/instances`.
-It is designed for a large compute fleet:
+This is a report-only audit of `/var/lib/nova/instances` across a compute
+fleet. It runs in three steps:
 
-1. Ansible collects directory, mount, and libvirt evidence from each compute.
-2. The OpenStack client exports active and deleted server records.
-3. Python correlates the data and reports duplicate UUIDs and stale-directory
-   candidates.
+1. Collect directory, mount, and libvirt evidence from every compute:
+   * openstack-ansible: `playbooks/audit_instances.yml`, run over SSH with
+     `nova-compute` and libvirt on the host;
+   * Genestack: `genestack/collect_instances.py`, which uses `kubectl exec`
+     into each libvirt pod and needs no SSH.
+   Both write one JSON file per compute to `audit-data/instances/`, in the
+   same schema.
+2. Export active and deleted server records with the OpenStack client.
+3. Correlate both with `scripts/nova_instance_audit.py`.
 
-The audit never deletes, renames, or changes a remote directory.
+The audit never deletes, renames, or changes a directory.
 
-## Collect from computes
+## 1. Collect
 
-Put the compute hosts in an Ansible group named `nova_compute`, or override the
-group name with `-e nova_compute_group=...`.
-
-Run from this directory:
+openstack-ansible, from the repository root on the deploy host:
 
 ```bash
-ansible-playbook -i /path/to/inventory audit_instances.yml
+ansible-playbook -i /opt/openstack-ansible/inventory/dynamic_inventory.py \
+  playbooks/audit_instances.yml
+# Optional overrides:
+#   -e nova_compute_group=nova_compute -e instances_path=/var/lib/nova/instances
+#   -e collect_directory_sizes=true    (runs du; slow on large local disks)
+#   -e virsh_command="virsh -c qemu:///system"
 ```
 
-The playbook writes one JSON file per compute below `audit-data/`. Override the
-path when needed:
+Genestack, from the controller:
 
 ```bash
-ansible-playbook -i /path/to/inventory audit_instances.yml \
-  -e instances_path=/var/lib/nova/instances \
-  -e output_dir="$PWD/audit-data" \
-  -e collect_directory_sizes=true
+python3 genestack/collect_instances.py                    # every node with a libvirt pod
+python3 genestack/collect_instances.py --node compute-01 --collect-directory-sizes
 ```
 
-Directory sizes are disabled by default because `du` can be expensive when
-local instance disks are large. Enable them after the initial scan if useful.
+If a compute's libvirt query fails, the collection records it and the
+analyzer classifies that compute's directories as `INCOMPLETE_LIBVIRT_DATA`;
+none of them is called stale. Collections made before this fix reported
+`libvirt_rc=0` even when `virsh` failed. The analyzer also reads the in-band
+`VIRSH_RC` line, so those older files are handled correctly too.
 
-## Export Nova state
+## 2. Export Nova state
 
-Use an administrative or system-scoped OpenStack credential so host attributes
-and all projects are visible:
+Use an admin credential so host attributes and all projects are visible:
 
 ```bash
-openstack server list --all-projects --long --limit -1 -f json \
-  > control-servers.json
-openstack server list --all-projects --deleted --long --limit -1 -f json \
-  > control-deleted-servers.json
-openstack compute service list -f json > compute-services.json
-openstack hypervisor list --long -f json > hypervisors.json
+openstack server list --all-projects --long --limit -1 -f json > control-servers.json
+openstack server list --all-projects --deleted --long --limit -1 -f json > control-deleted-servers.json
 ```
 
-If the cloud limits the result size, paginate the server listing and pass
-multiple `--servers` or `--deleted` arguments to the analyzer.
+Genestack runs Nova's archive CronJob, and OSA sites often run
+`archive_deleted_rows` too. Archived servers no longer appear in the
+`--deleted` listing, so their directories are classified as having no Nova
+record.
 
-## Analyze
+## 3. Analyze
 
 ```bash
-python3 nova_instance_audit.py \
-  --compute-dir audit-data \
+python3 scripts/nova_instance_audit.py \
+  --compute-dir audit-data/instances \
   --servers control-servers.json \
   --deleted control-deleted-servers.json \
-  --format table
-```
+  --findings-only --format table
 
-For automation:
-
-```bash
-python3 nova_instance_audit.py \
-  --compute-dir audit-data \
-  --servers control-servers.json \
-  --deleted control-deleted-servers.json \
-  --findings-only --format json > instance-directory-audit.json
-```
-
-The default age threshold is seven days. It is a safety filter, not proof that
-a directory is stale:
-
-```bash
-python3 nova_instance_audit.py \
-  --compute-dir audit-data \
-  --servers control-servers.json \
-  --deleted control-deleted-servers.json \
+python3 scripts/nova_instance_audit.py --compute-dir audit-data/instances \
+  --servers control-servers.json --deleted control-deleted-servers.json \
   --min-age-days 14 --format csv > instance-directory-audit.csv
 ```
 
-## Interpret classifications
+Exit status: 0 no findings, 1 error or incomplete collection (see the
+warnings), 2 findings.
 
-Important classifications include:
+## Classifications
 
-- `LIVE_OR_STOPPED`: Nova's host matches a libvirt domain on the compute.
-- `EXPECTED_RESIZE`: a `_resize` directory exists while Nova reports a
-  resize, migration, or verification-related state.
-- `STALE_ORPHAN_CANDIDATE`: no Nova record or libvirt domain, and old enough
-  to review as a possible stale directory.
-- `STALE_DELETE_CANDIDATE`: an old `_del` directory without a libvirt domain
-  or active deletion context.
-- `DUPLICATE_NONOWNER_CANDIDATE`: the same UUID is on local storage on more
-  than one compute, with one other compute showing the only active
-  libvirt/Nova-host match.
-- `INCOMPLETE_LIBVIRT_DATA`: collection failed, so the row must not be treated
-  as stale.
+| Classification | Meaning |
+| --- | --- |
+| `LIVE_OR_STOPPED` | Nova's host matches a libvirt domain on this compute. |
+| `EXPECTED_RESIZE` | A `_resize` directory exists while Nova reports a resize, migration, or verify state. |
+| `STALE_ORPHAN_CANDIDATE` | No Nova record and no libvirt domain, and older than `--min-age-days`. |
+| `STALE_DELETED_INSTANCE_CANDIDATE` | The Nova record is deleted, there is no libvirt domain, and it is old enough. |
+| `STALE_DELETE_CANDIDATE` | An old `_del` directory with no libvirt domain and no deletion in progress. |
+| `DUPLICATE_NONOWNER_CANDIDATE` | The same UUID is on local storage on several computes, and another compute holds the only active libvirt/Nova-host match. |
+| `INCOMPLETE_LIBVIRT_DATA` | The libvirt collection failed, so no stale decision is safe. |
+| `REVIEW_*`, `RECENT_*` | Needs a human look; see the `reasons` column. |
 
-Do not remove a candidate until you verify the path is not shared, no process
-has it open, no libvirt XML references it, and no migration, evacuation,
-resize, rebuild, or deletion operation is still active. A deleted or absent
-Nova record is useful evidence, but is not by itself sufficient for cleanup.
+The default age threshold is seven days. It is a safety filter, not proof
+that a directory is stale. Before removing a candidate, verify that the path
+is not shared, no process has it open, no libvirt XML references it, and no
+migration, evacuation, resize, rebuild, or deletion is still running.

@@ -10,3 +10,7 @@ inventory/hosts.ini
 
 # Python virtualenv used to run the scripts
 .venv/
+
+# Database URL files and remediation backups/audit logs (contain secrets/data)
+*.url
+remediation-backups/

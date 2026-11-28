@@ -6,7 +6,9 @@ servers, lists Placement resource providers, then reads each provider's
 allocations and compares compute-provider roots with the server's current
 hypervisor.
 
-This is intended for OpenStack Zed deployments.  It requires an administrative
+Supported: openstack-ansible Zed and later, Genestack 2024.1-2026.1.  The
+default microversions (compute 2.53, placement 1.28) exist on all of them.
+It requires an administrative
 or system-scoped credential because the Nova host fields and an all-project
 server listing are normally admin-only.  A consumer that is absent from the
 Nova server listing is reported as an orphan *candidate*: migration consumers
@@ -20,6 +22,8 @@ Examples::
         > placement-audit.json
 
 No Placement PUT or DELETE endpoint is called by this program.
+
+Exit status: 0 clean, 1 error (incomplete audit), 2 findings.
 """
 
 from __future__ import annotations
@@ -34,7 +38,21 @@ import re
 import shutil
 import sys
 import textwrap
+from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from openstack_audit.common import (  # noqa: E402
+    EXIT_ERROR,
+    EXIT_FINDINGS,
+    EXIT_OK,
+    AuditError,
+    json_safe as _json_safe,
+    normalize as _normalize,
+    resource_dict as _resource_dict,
+    sanitize_error as _sanitize_error,
+)
 
 
 DEFAULT_COMPUTE_API_VERSION = "2.53"
@@ -61,28 +79,6 @@ TRANSITIONAL_STATUSES = {
 }
 
 
-class AuditError(RuntimeError):
-    """An error that prevents a trustworthy audit."""
-
-
-def _normalize(value: Any) -> str | None:
-    if value is None:
-        return None
-    text = str(value).strip()
-    return text.lower() if text else None
-
-
-def _resource_dict(value: Any) -> dict[str, Any]:
-    if isinstance(value, Mapping):
-        return dict(value)
-    to_dict = getattr(value, "to_dict", None)
-    if callable(to_dict):
-        converted = to_dict()
-        if isinstance(converted, Mapping):
-            return dict(converted)
-    return {}
-
-
 def _resource_value(resource: Any, *names: str) -> Any:
     if isinstance(resource, Mapping):
         for name in names:
@@ -93,25 +89,6 @@ def _resource_value(resource: Any, *names: str) -> Any:
         if value is not None:
             return value
     return None
-
-
-def _json_safe(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return {str(key): _json_safe(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple, set)):
-        return [_json_safe(item) for item in value]
-    if isinstance(value, (str, int, float, bool)) or value is None:
-        return value
-    isoformat = getattr(value, "isoformat", None)
-    if callable(isoformat):
-        return isoformat()
-    return str(value)
-
-
-def _sanitize_error(error: Exception) -> str:
-    message = str(error).strip() or error.__class__.__name__
-    message = re.sub(r"(?i)(x-auth-token|authorization|password|secret)\s*[:=]\s*[^,; ]+", r"\1=<redacted>", message)
-    return message[:500]
 
 
 def _parse_microversion(value: str) -> tuple[int, int]:
@@ -331,7 +308,8 @@ def _server_records(
         server_id = _normalize(_resource_value(raw_server, "id", "server_id"))
         if not server_id:
             continue
-        host = _resource_value(raw_server, "OS-EXT-SRV-ATTR:host", "host")
+        # openstacksdk exposes OS-EXT-SRV-ATTR:host as ``compute_host``.
+        host = _resource_value(raw_server, "compute_host", "OS-EXT-SRV-ATTR:host", "host")
         hypervisor_hostname = _resource_value(
             raw_server,
             "OS-EXT-SRV-ATTR:hypervisor_hostname",
@@ -581,7 +559,11 @@ def audit(connection: Any, args: argparse.Namespace) -> dict[str, Any]:
     for raw in raw_hypervisors:
         hypervisor_id = _normalize(_resource_value(raw, "id", "uuid"))
         hypervisor_hostname = _resource_value(raw, "hypervisor_hostname", "name")
-        host = _resource_value(raw, "host")
+        # openstacksdk puts the service host in ``service_details``.
+        service_details = _resource_value(raw, "service_details", "service") or {}
+        host = _resource_value(raw, "host") or (
+            service_details.get("host") if isinstance(service_details, dict) else None
+        )
         provider = roots_by_id.get(hypervisor_id or "")
         match_type = "uuid" if provider else None
         if provider is None:
@@ -675,8 +657,9 @@ def audit(connection: Any, args: argparse.Namespace) -> dict[str, Any]:
 
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
+        "schema_version": 1,
+        "tool": "placement_allocation_audit",
         "read_only": True,
-        "nova_release_target": "Zed",
         "compute_api_version": args.compute_api_version,
         "placement_api_version": args.placement_api_version,
         "scope": {
@@ -705,7 +688,7 @@ def audit(connection: Any, args: argparse.Namespace) -> dict[str, Any]:
 def _render_table(report: Mapping[str, Any], width: int) -> str:
     summary = report["summary"]
     lines = [
-        "Placement allocation audit (read-only; Nova target: Zed)",
+        "Placement allocation audit (read-only)",
         "  "
         + "  ".join(
             [
@@ -822,7 +805,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--exit-zero",
         action="store_true",
-        help="return zero even when consistency findings are present; operational errors still return 2",
+        help="return zero even when consistency findings are present; operational errors still return 1",
     )
     return parser
 
@@ -837,7 +820,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         import openstack
     except ImportError:
         print("ERROR: openstacksdk is required; install requirements.txt", file=sys.stderr)
-        return 2
+        return EXIT_ERROR
 
     try:
         connection = openstack.connect(
@@ -852,7 +835,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 json.dumps(
                     {
                         "read_only": True,
-                        "nova_release_target": "Zed",
                         "operational_errors": [{"kind": "fatal", "error": str(error)}],
                     },
                     indent=2,
@@ -861,10 +843,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         else:
             print(f"ERROR: {error}", file=sys.stderr)
-        return 2
+        return EXIT_ERROR
     except Exception as error:
         print(f"ERROR: {_sanitize_error(error)}", file=sys.stderr)
-        return 2
+        return EXIT_ERROR
 
     if args.format == "json":
         print(json.dumps(_json_safe(report), indent=2, sort_keys=True))
@@ -875,10 +857,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(_render_table(report, width))
 
     if report["operational_errors"]:
-        return 2
+        return EXIT_ERROR
     if report["findings"] and not args.exit_zero:
-        return 1
-    return 0
+        return EXIT_FINDINGS
+    return EXIT_OK
 
 
 if __name__ == "__main__":
