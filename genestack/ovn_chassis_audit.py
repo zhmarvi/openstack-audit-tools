@@ -30,7 +30,6 @@ controller.  Exit status: 0 clean, 1 error, 2 findings.
 from __future__ import annotations
 
 import argparse
-import json
 import shlex
 import subprocess
 import sys
@@ -41,7 +40,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from openstack_audit import common, osclient  # noqa: E402
+from openstack_audit import common, osclient, ovn  # noqa: E402
 from openstack_audit.common import AuditError, add_finding, normalize  # noqa: E402
 from openstack_audit.k8s import Kubectl, add_kubectl_args  # noqa: E402
 
@@ -75,32 +74,13 @@ def _ko(args: argparse.Namespace, *argv: str) -> str:
     return result.stdout
 
 
-def _decode(value: Any) -> Any:
-    """Decode OVSDB JSON values (uuid/set/map) into Python values."""
-
-    if isinstance(value, list) and len(value) == 2 and value[0] in {"uuid", "named-uuid"}:
-        return value[1]
-    if isinstance(value, list) and len(value) == 2 and value[0] == "set":
-        return [_decode(item) for item in value[1]]
-    if isinstance(value, list) and len(value) == 2 and value[0] == "map":
-        return {str(k): _decode(v) for k, v in value[1]}
-    return value
-
-
-def _as_list(value: Any) -> list[Any]:
-    if value in (None, "", []):
-        return []
-    return value if isinstance(value, list) else [value]
+_decode = ovn.decode
+_as_list = ovn.as_list
 
 
 def sb_list(args: argparse.Namespace, table: str, columns: str) -> list[dict[str, Any]]:
     output = _ko(args, "sbctl", "--format=json", f"--columns={columns}", "list", table)
-    try:
-        data = json.loads(output)
-    except ValueError as error:
-        raise AuditError(f"ovn-sbctl list {table} returned invalid JSON") from error
-    headings = data.get("headings", [])
-    return [{heading: _decode(cell) for heading, cell in zip(headings, row)} for row in data.get("data", [])]
+    return ovn.parse_ovsdb_json(output, f"ovn-sbctl list {table}")
 
 
 def _short(value: Any) -> str:

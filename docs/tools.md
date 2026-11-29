@@ -36,6 +36,14 @@ Genestack (Kube-OVN + ML2/OVN), from the controller (needs `kubectl ko`):
 python3 genestack/ovn_chassis_audit.py --os-cloud default
 ```
 
+To check why one VM is or is not reachable, and to prove real egress with a
+probe VM, see [vm-connectivity.md](vm-connectivity.md):
+
+```bash
+python3 genestack/vm_connectivity_check.py <server>
+python3 active-tests/probe_vm_egress.py --network <net> --image cirros --flavor m1.tiny   # dry run
+```
+
 `ovn_chassis_audit.py` looks at the OVN southbound DB, chassis, gateways, and
 raft. It does not repeat Genestack's `ops-tools/ovn` checks (Neutron vs
 northbound ports, routers, NAT, ACLs, and Kube-OVN IP CRDs); run those

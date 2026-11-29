@@ -22,6 +22,7 @@ The tools need Python 3.8+ and admin credentials for the cloud (`clouds.yaml`).
 | `genestack/` | Read-only Genestack tools that use `kubectl` (no SSH), including collectors that write the same JSON as the playbooks. |
 | `pre-deploy/` | Checks to run before a deployment or upgrade. |
 | `remediation/` | Tools that change things. Dry run by default, with guardrails. See [docs/remediation.md](docs/remediation.md). |
+| `active-tests/` | Tests that create short-lived resources (probe VMs) and always clean up. Same guardrails as remediation. |
 | `deploy/genestack/` | Container image and suspended CronJobs for the read-only audits. See [docs/genestack-cronjobs.md](docs/genestack-cronjobs.md). |
 | `openstack_audit/` | Shared library (output, exit codes, DB, kubectl). |
 | `docs/` | Usage and access guides. |
@@ -46,6 +47,8 @@ The tools need Python 3.8+ and admin credentials for the cloud (`clouds.yaml`).
 | `scripts/db_soft_delete_report.py` | Soft-deleted row build-up and unpurged shadow tables | yes | yes |
 | `scripts/mariadb_health_audit.py` | Galera/replication health, connection use, long queries/transactions, schema issues | yes | yes |
 | `scripts/rabbitmq_audit.py` | Partitions, alarms, resource use, queue backlogs, queues without consumers, quorum health | yes | yes |
+| `genestack/vm_connectivity_check.py` | Why one VM is or is not reachable: port binding, Geneve underlay, ovn-trace, pings from inside its network, floating IP | n/a | yes |
+| `active-tests/probe_vm_egress.py` | Boots a probe VM to prove real egress (gateway, metadata, ping, DNS, HTTP), then deletes it | yes | yes |
 | `genestack/k8s_health_audit.py` | Node, pod, workload, job, PVC, operator CR, and Helm release health | n/a | yes |
 | `pre-deploy/egress_check.py` | Unreachable package, image, chart, and source URLs (with or without a proxy) | yes | yes |
 | `remediation/fix_backing_image.py` | Restores a deleted Glance image from an instance's backing file | yes (ssh) | yes (kubectl) |
@@ -53,6 +56,7 @@ The tools need Python 3.8+ and admin credentials for the cloud (`clouds.yaml`).
 \* Needs `kubectl ko`; on OSA with OVN use `ovn-sbctl` directly via `--ko-command`.
 
 Usage examples for each tool, on both deployments, are in [docs/tools.md](docs/tools.md).
+VM connectivity testing is described in [docs/vm-connectivity.md](docs/vm-connectivity.md).
 
 ## Quick start
 
